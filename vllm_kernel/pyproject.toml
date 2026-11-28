@@ -1,0 +1,8 @@
+[project]
+name = "vllm-kernel"
+version = "0.1.0"
+description = "T2S Lab vLLM 커널 연결 5주 실습"
+requires-python = ">=3.12"
+dependencies = [
+    "vllm==0.34.0",
+]

@@ -1,5 +1,6 @@
 - [2026-07-25 vector add(triton & cuda)](./pmpp_v2/vectoradd_py/)
 - [Triton tutorial 학습 및 구현 가이드](./trition_tutorial/)
+- [T2S Lab vLLM 커널 연결 5주](./vllm_kernel/)
 
 ## Modal에서 실행하기
 

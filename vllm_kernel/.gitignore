@@ -1,0 +1,3 @@
+.venv/
+week*/vllm_cache/
+week*/.bench_*
