@@ -42,9 +42,10 @@ def stage1(x):
 
     def backend(gm: torch.fx.GraphModule, example_inputs):
         print(gm.code)
+        print(gm.graph)
         return gm.forward  # 컴파일하지 않고 그대로 실행
 
-    torch._dynamo.reset()
+    torch._dynamo.reset()  # Dynamo가 기억해 둔 컴파일 결과를 지움.
     torch.compile(f, backend=backend)(x)
 
 
@@ -58,6 +59,7 @@ def stage2(x):
             print(gm.code)
             # AOTAutograd는 인자를 리스트 하나로 넘기는 "boxed" 호출 규약을 쓴다 (../../torch_compile/aot_autograd.py와 같음)
             return make_boxed_func(gm.forward)
+
         return compiler
 
     banner("2-a. AOTAutograd, requires_grad=False (추론 = vLLM 상황)")
@@ -94,7 +96,9 @@ def stage3(x):
             keep.append(ln)
     print("\n".join(keep))
     n_kernels = sum(1 for ln in lines if ln.startswith("@triton.jit"))
-    print(f"\n→ Triton 커널 {n_kernels}개 (floor, ceil, add, sum, +1 = eager에서는 연산 5개)")
+    print(
+        f"\n→ Triton 커널 {n_kernels}개 (floor, ceil, add, sum, +1 = eager에서는 연산 5개)"
+    )
 
 
 # ---------------------------------------------------------------------------

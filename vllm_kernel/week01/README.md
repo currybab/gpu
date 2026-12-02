@@ -173,6 +173,26 @@ def triton_per_fused_add_ceil_floor_sum_0(in_out_ptr0, in_ptr0, xnumel, r0_numel
 
 ### 0-6. 이것이 vLLM과 이어지는 곳
 
+`VllmBackend`는 AOTAutograd를 대체하지 않는다. Dynamo backend 자리에서 AOTAutograd·Inductor를 **감싸는 바깥 함수**다. 먼저 그래프를 자른 뒤, 조각마다 PyTorch 표준 경로를 그대로 부른다.
+
+```
+torch.compile(model, backend=VllmBackend)
+└─ Dynamo: 바이트코드 추적 → FX 그래프 (torch.* 수준, 모델 전체)
+   └─ VllmBackend(gm, example_inputs)               ← Dynamo backend 자리 (backends.py:832)
+      ├─ split_graph: 어텐션 노드에서 자름 → 조각 57개
+      └─ for 각 연산 조각:
+         └─ standalone_compile(조각)                 ← compiler_interface.py:404
+            └─ compile_fx
+               ├─ AOTAutograd: aten 수준으로 내림 (추론이라 fw만, --stage 2-a)
+               └─ Inductor
+                  ├─ post-grad pass ← vLLM 퓨전 pass(passes/fusion/)가 여기 끼어듦
+                  ├─ lowering / 스케줄링 / 퓨전
+                  └─ Triton 코드 생성 (--stage 3)
+```
+
+데이터가 흐르는 순서: Dynamo → [VllmBackend: 자르기] → AOTAutograd → [vLLM post-grad pass] → Inductor codegen.
+vLLM이 끼어드는 자리는 AOTAutograd **앞**(그래프 자르기)과 **뒤**(post-grad pass) 두 군데다.
+
 | torch.compile 개념 | vLLM에서 |
 |---|---|
 | Dynamo backend 함수 | `VllmBackend`: 모델 전체 그래프를 받아 `splitting_ops`에서 자름 → 실습 ② |
@@ -185,6 +205,14 @@ def triton_per_fused_add_ceil_floor_sum_0(in_out_ptr0, in_ptr0, xnumel, r0_numel
 
 Dynamo가 안을 들여다보지 말고 "상자 하나"로 다루게 하는 방법. 그래프에는 노드 하나만 남는다.
 상자 안에서 무슨 일이 일어나는지 모르니, 컴파일러에게 **출력 모양만 알려주는 fake 구현**이 필요하다 (AOTAutograd와 Inductor는 진짜 데이터 대신 FakeTensor로 그래프를 추적하므로). → 실습 ①
+
+**op 이름 뒤의 `.default`, `.Tensor`는 오버로드 이름이다.** op 하나에 시그니처가 여러 개 있을 수 있다 (C++ 오버로딩과 같음).
+
+- `torch.ops.t2s.rms_norm` = `OpOverloadPacket` (같은 이름의 op 묶음), `torch.ops.t2s.rms_norm.default` = `OpOverload` (그중 시그니처 하나). 이름을 따로 붙이지 않은 유일한 오버로드가 `.default`다.
+- aten 예 (`--stage 2` 출력): `floor.default`, `add.Tensor` (`.Scalar`, `.out`도 있음), `sum.dim_IntList` (전체 합은 `sum.default`).
+- Dynamo 그래프에는 packet(`t2s.rms_norm`)으로, AOTAutograd 이후 aten 그래프에는 overload(`t2s.rms_norm.default`)로 찍힌다.
+- 그래프 노드 target, `opcheck`, vLLM 퓨전 pass의 패턴 매칭은 모두 **overload 단위**로 동작한다. 평소 호출할 때는 packet을 불러도 인자를 보고 알아서 고른다.
+- 직접 등록하려면 `@custom_op`으로는 안 되고 스키마에 적는다: `torch.library.Library("t2s", "FRAGMENT").define("rms_norm.residual(Tensor x, ...) -> ...")`. 다만 vLLM은 오버로드 대신 이름을 따로 붙이는 쪽(`rms_norm` / `fused_add_rms_norm`)을 택한다.
 
 ## 1. 실습 ①: Triton RMSNorm을 custom op으로
 
@@ -227,6 +255,13 @@ output         output    output                   ((add,),)
 `torch.library.opcheck`는 PyTorch가 제공하는 등록 검사기다. fake 구현의 출력 모양이 실제와 같은지, 스키마가 맞는지 등을 확인한다.
 
 ## 2. 실습 ②: vLLM이 만든 그래프에서 어텐션 노드 찾기
+
+### Qwen3 구조
+
+![Qwen3 구조](https://img.buidl.day/blog/qwen3.jpg)
+
+Qwen3-0.6B: 28 레이어, hidden 1024, q 16헤드 / kv 8헤드(GQA), head_dim 128. 레이어마다 `input_layernorm → qkv_proj → q_norm/k_norm → RoPE → attention → o_proj → (+residual) post_attention_layernorm → gate_up_proj → SiLU·mul → down_proj (+residual)`.
+아래 그래프의 노드들은 모두 이 순서대로 나온다.
 
 `run_qwen3.py`는 `VLLM_CACHE_ROOT=./vllm_cache`로 캐시를 이 폴더 안에 남긴다. 그래프 파일 위치:
 
@@ -278,6 +313,36 @@ submod_56 [마지막 MLP, 최종 norm]
 - 로그의 `custom_ops: ['none']`: Inductor를 쓰면 vLLM의 CustomOp(RMSNorm 등)을 기본으로 끈다. W2에서 `["none", "+rms_norm"]`으로 켜는 이유.
 - Linear는 `torch.ops.*`가 아니라 `torch._C._nn.linear`로 기록돼 위 표에 안 잡힌다. 세어 보면 112개 = 28 레이어 × (qkv, o, gate_up, down).
 
+### Q&A
+
+**Q. "조각"이란?**
+A. `split_graph`가 Dynamo의 모델 전체 그래프를 잘라 만든 서브그래프(`submod_N`, 각각 독립된 `GraphModule`) 하나.
+
+- splitting op(`unified_kv_cache_update`, `unified_attention_with_output`)은 따로 떼어 자기 조각이 된다 → 어텐션 조각 (홀수 번호).
+- 그 사이에 연속한 나머지 노드는 한 조각으로 묶인다 → 연산 조각 (짝수 번호). 어텐션 28개의 앞·사이·뒤라서 28 + 1 = 29개.
+- `computation_graph.py`의 맨 위 `GraphModule.forward`는 `self.submod_0(...)`, `self.submod_1(...)` …을 차례로 부르는 뼈대이고, 그 아래 `class submod_N`이 57개 있다.
+- 조각이 처리 단위다: 연산 조각마다 따로 Inductor 컴파일(`standalone_compile`) + 따로 CUDA graph 캡처 (= **piecewise** CUDA graph). 어텐션 조각은 컴파일·캡처하지 않는다 (FULL_AND_PIECEWISE의 decode 배치는 예외로 어텐션까지 통째로 FULL 캡처).
+
+**Q. `submod_0` 안에는 뭐가 있나?** (레이어 0의 어텐션 직전까지)
+`s72`는 토큰 수를 나타내는 심볼(동적 모양)이다.
+
+```python
+embedding = F.embedding(input_ids.long(), embed_w)                      # [s72, 1024]
+x = vllm_ir.rms_norm(embedding, input_layernorm_w, 1e-6)                # 레이어 0: residual 없음 → add 없는 버전
+qkv = torch._C._nn.linear(x, qkv_proj_w)                                # [s72, 4096]
+q, k, v = qkv.split([2048, 1024, 1024], -1)                            # q 16×128, k/v 8×128
+q = vllm_ir.rms_norm(q.view(s72, 16, 128), q_norm_w, 1e-6)              # 헤드별 norm (rmsnorm.py의 (8,16,128) 케이스)
+k = vllm_ir.rms_norm(k.view(s72, 8, 128),  k_norm_w, 1e-6)
+cos, sin = cos_sin_cache.index_select(0, positions).chunk(2, -1)       # RoPE: 순수 torch 연산으로 풀려 있음
+x1, x2 = q.chunk(2, -1);  q = cat(x1*cos - x2*sin, x2*cos + x1*sin)    # NeoX 스타일, k도 같은 연산
+out_buf = torch.empty([s72, 2048], bf16, 'cuda')                        # 어텐션이 결과를 써 넣을 버퍼
+return (k, v, q, out_buf, embedding)                                    # embedding = residual → submod_2로
+```
+
+- RoPE가 custom op이 아니라 `mul/sub/add/cat`으로 풀려 있어 Inductor가 퓨전할 수 있다. 크기 0인 `cat` 조각은 partial rotary용 범용 코드의 흔적 (Qwen3는 128 전체 회전).
+- `unified_attention_with_output`은 이름대로 결과를 반환하지 않고 받은 버퍼(`out_buf`)에 쓴다. 그 버퍼를 이 조각에서 할당한다.
+- 중간의 `aten.sym_size.int`는 토큰 수를 다시 꺼내는 노드 (위 표의 112개).
+
 ## 3. 실습 ③: `cudagraph_mode` 비교
 
 ```sh
@@ -294,6 +359,44 @@ decode 1스텝 시간 = (T(1+256토큰) − T(1토큰)) / 256, 3회 중 최솟�
 | EAGER (컴파일 X, CUDA graph X) | 8.9 | 4.76 (0.98x) | 5.02 (1.00x) | 5.24 (0.99x) |
 
 greedy 출력 앞 32토큰은 네 모드 모두 같았다.
+
+### 모드란?
+
+`cudagraph_mode`는 **모델 실행의 어느 부분을 CUDA graph로 잡을지** 정하는 설정이다 (torch.compile 여부와는 별개의 축).
+
+**CUDA graph**: 커널 launch 순서를 한 번 녹화(capture)해 두고 통째로 재생(replay)한다. CPU의 launch·Python 비용이 거의 사라진다.
+대신 모양과 메모리 주소가 고정되므로, vLLM은 배치 크기별로 미리 여러 개 녹화해 두고(`cudagraph_capture_sizes` = 1, 2, 4, 8, …, 512) 실제 배치를 가장 가까운 크기로 패딩해 재생한다. 매 스텝 바뀌는 값(토큰, 시퀀스 길이 등)은 고정 버퍼에 복사해 넣는다.
+
+정의 (`vllm/config/compilation.py:129`). 튜플 모드는 `(decode만 있는 배치, prefill이 섞인 배치)`에 각각 다른 방식을 쓴다는 뜻.
+
+```python
+NONE = 0;  PIECEWISE = 1;  FULL = 2
+FULL_DECODE_ONLY   = (FULL, NONE)
+FULL_AND_PIECEWISE = (FULL, PIECEWISE)   # 기본값
+```
+
+레이어 하나를 실행할 때 (`[연산 조각]` = Inductor로 컴파일된 o_proj/norm/MLP/qkv/RoPE, `[어텐션]` = `unified_attention_with_output`):
+
+```
+EAGER     : 커널 커널 커널 …                                        (컴파일 X, 그래프 X)
+NONE      : [연산 조각: 퓨전된 커널 각각 launch] [어텐션] [연산 조각] …
+PIECEWISE : [▶ replay] [어텐션: 일반 실행] [▶ replay] [어텐션] …      (조각마다 replay)
+FULL      : [▶▶▶▶▶▶▶ 모델 전체 replay 1번 ▶▶▶▶▶▶▶]                    (어텐션까지 포함)
+```
+
+| 모드 | torch.compile | CUDA graph 범위 | decode 1스텝에서 CPU가 하는 일 |
+|---|---|---|---|
+| EAGER (`enforce_eager=True`) | X | 없음 | 커널 수백 개 launch |
+| NONE | O | 없음 | 퓨전으로 수는 줄었지만 개별 launch |
+| PIECEWISE | O | 연산 조각마다 (29개), 어텐션은 그래프 밖 | replay 29번 + 어텐션 28번 실행 |
+| FULL | O | 모델 전체 1개 | replay 1번 |
+| FULL_DECODE_ONLY | O | decode 배치만 FULL, 섞인 배치는 그래프 없음 | |
+| **FULL_AND_PIECEWISE** | O | decode 배치는 FULL, 섞인 배치는 PIECEWISE | decode는 replay 1번 |
+
+EAGER는 `cudagraph_mode` 값이 아니라 `enforce_eager=True`(컴파일·그래프 모두 끔)로, 기준으로 함께 잰 것이다.
+
+**왜 어텐션은 그래프에 넣기 어렵나**: 배치마다 요청 수, 요청별 시퀀스 길이, KV 캐시 블록 위치가 다르다. prefill이 섞이면 조합이 너무 많아 미리 녹화할 수 없으니 어텐션만 밖에서 실행한다 (PIECEWISE).
+decode만 있는 배치는 요청당 1토큰이라 모양이 단순해, 메타데이터를 고정 버퍼에 담으면 어텐션까지 녹화할 수 있다 (FULL). 단 **어텐션 백엔드가 지원해야 한다** → W5에서 우리 백엔드가 CUDA graph를 어디까지 지원하나가 문제가 된다.
 
 ### 해석
 

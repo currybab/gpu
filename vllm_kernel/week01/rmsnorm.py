@@ -11,6 +11,8 @@ RMSNorm:  y = x / sqrt(mean(x^2) + eps) * weight
 import torch
 import triton
 import triton.language as tl
+from functorch.compile import make_boxed_func
+from torch._dynamo.backends.common import aot_autograd
 
 
 # ---------------------------------------------------------------------------
@@ -57,10 +59,15 @@ def rms_norm_triton(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.
     BLOCK_N = triton.next_power_of_2(N)
     num_warps = 4 if BLOCK_N <= 2048 else 8
     _rms_norm_kernel[(M,)](
-        x2d, weight, y2d,
-        x2d.stride(0), y2d.stride(0),
-        N, eps,
-        BLOCK_N=BLOCK_N, num_warps=num_warps,
+        x2d,
+        weight,
+        y2d,
+        x2d.stride(0),
+        y2d.stride(0),
+        N,
+        eps,
+        BLOCK_N=BLOCK_N,
+        num_warps=num_warps,
     )
     return y2d.view(x.shape)
 
@@ -101,11 +108,12 @@ if __name__ == "__main__":
     eps = 1e-6
 
     # --- 정확도: Qwen3-0.6B에서 실제로 나오는 모양들 ---
+    # 커널 정확도 검사하는 코드.
     cases = [
-        ((1, 1024), torch.bfloat16),       # decode 1토큰, hidden norm
-        ((37, 1024), torch.bfloat16),      # prefill, 행 수가 2의 거듭제곱이 아님
-        ((8, 16, 128), torch.bfloat16),    # q_norm: (tokens, heads, head_dim)
-        ((4, 1000), torch.float32),        # N이 2의 거듭제곱이 아님 → mask 확인
+        ((1, 1024), torch.bfloat16),  # decode 1토큰, hidden norm
+        ((37, 1024), torch.bfloat16),  # prefill, 행 수가 2의 거듭제곱이 아님
+        ((8, 16, 128), torch.bfloat16),  # q_norm: (tokens, heads, head_dim)
+        ((4, 1000), torch.float32),  # N이 2의 거듭제곱이 아님 → mask 확인
     ]
     for shape, dtype in cases:
         x = torch.randn(shape, device=dev, dtype=dtype)
@@ -120,9 +128,15 @@ if __name__ == "__main__":
     # (fake 구현과 실제 구현의 출력 메타데이터 일치, 스키마, autograd 등록 여부 등)
     x = torch.randn(8, 1024, device=dev, dtype=torch.bfloat16)
     w = torch.randn(1024, device=dev, dtype=torch.bfloat16)
-    torch.library.opcheck(torch.ops.t2s.rms_norm.default, (x, w, eps),
-                          test_utils=("test_schema", "test_faketensor", "test_aot_dispatch_static"))
+    torch.library.opcheck(
+        torch.ops.t2s.rms_norm.default,
+        (x, w, eps),
+        test_utils=("test_schema", "test_faketensor", "test_aot_dispatch_static"),
+    )
     print("[OK] opcheck")
+    # test_autograd_registration 제외: backward를 등록했는지 검사합니다. 추론 전용이라 backward가 없어서 뺀 것으로 보입니다. 다만 입력이 requires_grad가 아니면 이 검사는 사실상 그냥 통과합니다.
+    # test_aot_dispatch_dynamic 대신 static: dynamic은 모양을 심볼(s0)로 두고 추적합니다.
+    # vLLM은 토큰 수를 동적 모양으로 컴파일하기 때문에, 오히려 dynamic 쪽이 실제 상황에 더 가깝습니다.
 
     # --- torch.compile 안에서 노드 하나로 보이는지 확인 ---
     # fullgraph=True: graph break가 하나라도 나면 에러. custom op이 잘 감싸졌다는 증거.
@@ -130,10 +144,30 @@ if __name__ == "__main__":
         return torch.ops.t2s.rms_norm(x, w, eps) * 2 + 1
 
     def show_graph(gm, example_inputs):
+        print("\n--- Dynamo Generated Code ---")
+        print(gm.code)
         print("\n--- Dynamo가 잡은 FX 그래프 ---")
         gm.graph.print_tabular()
         return gm.forward
 
     compiled = torch.compile(block, backend=show_graph, fullgraph=True)
+    torch.testing.assert_close(compiled(x, w), block(x, w))
+    print("\n[OK] torch.compile(fullgraph=True) 통과: graph break 없음")
+    print("=== === === === === === ===\n\n\n")
+
+    torch._dynamo.reset()
+
+    def printer():
+        def compiler(gm, example_inputs):
+            print("\n--- AOTAutograd Generated Code ---")
+            print(gm.code)
+            print("\n--- AOTAutograd가 잡은 FX 그래프 ---")
+            gm.graph.print_tabular()
+            return make_boxed_func(gm.forward)
+
+        return compiler
+
+    be = aot_autograd(fw_compiler=printer())
+    compiled = torch.compile(block, backend=be, fullgraph=True)
     torch.testing.assert_close(compiled(x, w), block(x, w))
     print("\n[OK] torch.compile(fullgraph=True) 통과: graph break 없음")
